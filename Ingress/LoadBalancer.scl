@@ -43,6 +43,11 @@ export type RuleTimeouts {
 	server: Time.Duration?,
 }
 
+/// The registered rule payload. Changes here or to a nested type can change
+/// the type hash pinned by the tests below. When the hash changes,
+/// `Skyr/Resource` holds lagging rules as pending for up to 10 minutes, so the
+/// proxy keeps its current configuration. Rules still lagging at expiry are
+/// dropped until their deployments re-register them.
 export type RuleOptions<TFrontend> {
 	frontend: TFrontend,
 	matchers: [Matcher],
