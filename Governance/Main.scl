@@ -1,3 +1,9 @@
+//! Access policies and publishing roles for the `Constructs` organization.
+//!
+//! This deployment makes the repositories publicly readable and grants the
+//! `GitHubActions` service account permission to push package updates. It
+//! exports no constructs for other repositories to import.
+
 import Skyr/IAM
 
 IAM.Policy({

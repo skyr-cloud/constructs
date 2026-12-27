@@ -1,3 +1,32 @@
+//! Route HTTP requests and TCP connections to services on a shared network
+//! using HAProxy. `Proxy` creates the listeners; each service registers its
+//! own routes with the returned `Rule` function.
+//!
+//! ```scl
+//! import Constructs/Ingress/LoadBalancer
+//!
+//! export let edge = LoadBalancer.Proxy({
+//! 	name: "edge",
+//! 	replicas: 2,
+//! 	replica: { cpu: 500, memory: 268435456 },
+//! 	frontends: #{ .web: { port: 80, mode: .http } },
+//! })
+//!
+//! edge.Rule({
+//! 	frontend: .web,
+//! 	matchers: [.host("example.com"), .path("/api")],
+//! 	backends: [{ address: "api.edge.internal", port: 8080 }],
+//! })
+//! ```
+//!
+//! Attach the service to `edge.network` and publish `api` in that network's
+//! DNS. Point the public DNS for `example.com` at `edge.addresses`. The rule
+//! matches `/api` and `/api/users` on that host, but not `/apix`.
+//!
+//! Other repositories in the same organization can import `edge` and call
+//! `edge.Rule` too. The network owner must grant them permission to attach
+//! workloads and publish DNS records on the network.
+
 import Self/Internal/HAProxy
 import Skyr/Resource
 import Skyr/Net
@@ -9,14 +38,31 @@ import Std/Secret
 import Std/Str
 import Std/Time
 
+/// Use `.tcp` to forward a byte stream or `.http` to route individual requests.
+/// HTTP frontends replace `X-Forwarded-For`, `X-Forwarded-Host` and
+/// `X-Forwarded-Proto` with the client address, original Host and scheme.
 export type Mode enum { .tcp, .http }
 
+/// One condition on a connection or request:
+///
+/// - `.sni(name)` matches the TLS server name on a TCP frontend or any
+///   frontend that terminates TLS.
+/// - `.host(name)` matches the HTTP Host without its port. Both hostname
+///   comparisons ignore case.
+/// - `.path(prefix)` matches an HTTP path at a segment boundary. Start the
+///   prefix with `/`; use `/` alone to match all paths.
 export type Matcher enum { .sni(Str), .host(Str), .path(Str) }
 
+/// `.connect` checks that the server accepts a TCP connection. On an HTTP
+/// frontend, `.http("/healthz")` instead sends a GET to the given path.
 export type Probe enum { .connect, .http(Str) }
 
+/// Active health checks for each server behind a rule. Three consecutive
+/// failures take a server out of rotation; two successes bring it back.
 export type HealthCheck {
+	/// Time between checks, for example `Time.multiply(Time.second, 10)`.
 	interval: Time.Duration,
+	/// How to check whether the server can take traffic.
 	probe: Probe,
 }
 
@@ -24,6 +70,7 @@ export type HealthCheck {
 export type Backend {
 	/// An address on the ingress network, or a name published on it.
 	address: Str,
+	/// Port the service listens on, independent of the frontend port.
 	port: Int,
 	/// How many of the addresses a name resolves to are served at once. A
 	/// name is one server unless this says otherwise, however many addresses
@@ -38,21 +85,33 @@ export type Backend {
 	servers: Int?,
 }
 
+/// Override backend timeouts for one rule. Omitted values inherit the
+/// proxy defaults.
 export type RuleTimeouts {
+	/// Time allowed to establish a backend connection.
 	connect: Time.Duration?,
+	/// Maximum inactivity on the backend side of a connection.
 	server: Time.Duration?,
 }
 
-/// The registered rule payload. Changes here or to a nested type can change
-/// the type hash pinned by the tests below. When the hash changes,
-/// `Skyr/Resource` holds lagging rules as pending for up to 10 minutes, so the
-/// proxy keeps its current configuration. Rules still lagging at expiry are
-/// dropped until their deployments re-register them.
+/// Route traffic on one frontend to a pool of backends. Rules with more
+/// distinct matchers take precedence, then those with longer paths, then
+/// longer hostnames. Only the first matching rule serves a request.
+///
+/// Changing this payload or a nested type can change the registered type
+/// hash. If it changes, `Skyr/Resource` keeps old rules pending for up to
+/// 10 minutes while the proxy retains its current configuration. After that,
+/// the proxy drops those rules until their deployments re-register them.
 export type RuleOptions<TFrontend> {
+	/// Key from the proxy's `frontends` dictionary, for example `.web`.
 	frontend: TFrontend,
+	/// At least one condition. All must match; use separate rules for alternatives.
 	matchers: [Matcher],
+	/// Servers to balance matching traffic across.
 	backends: [Backend],
+	/// Override the proxy's connect and server timeouts for these backends.
 	timeouts: RuleTimeouts?,
+	/// Defaults to a TCP connection check every two seconds.
 	healthCheck: HealthCheck?,
 	/// The certificate this rule's frontend should present for the hostnames
 	/// the rule matches. Only for a frontend that terminates TLS, and only
@@ -62,14 +121,22 @@ export type RuleOptions<TFrontend> {
 	tls: Certificate?,
 }
 
+/// Registration returned by `ingress.Rule`.
 export type Rule<TFrontend> {
+	/// Key of the frontend the rule was registered against.
 	frontend: TFrontend,
+	/// Qualified identifier of the registered rule instance.
 	qid: Str,
 }
 
+/// Proxy-wide timeout defaults. Frontends can override `client` and rules
+/// can override `connect` and `server`.
 export type Timeouts {
+	/// Time to establish a backend connection. Defaults to 5 seconds.
 	connect: Time.Duration?,
+	/// Maximum client-side inactivity. Defaults to 30 seconds.
 	client: Time.Duration?,
+	/// Maximum backend-side inactivity. Defaults to 30 seconds.
 	server: Time.Duration?,
 }
 
@@ -96,16 +163,21 @@ export type Certificate {
 	privateKey: Secret.Ref,
 }
 
+/// A listener shared by all rules that name this frontend. Each frontend
+/// needs its own port. Public ports below 1024 also reserve the port 30000
+/// higher inside each replica (for example, 30080 for port 80).
 export type FrontendOptions {
 	/// The port clients connect to: on every replica's public addresses for a
 	/// public frontend, on its address on the ingress network otherwise.
 	port: Int,
+	/// Use `.http` for host and path routing or `.tcp` for TLS passthrough.
 	mode: Mode,
 	/// Publish the frontend on the replicas' public addresses, which is the
 	/// default. A frontend that is not public answers only on the ingress
 	/// network, where a replica cannot bind a port below 1024 — so its port has
 	/// to be at least that.
 	public: Bool?,
+	/// Override the client inactivity timeout for this listener.
 	timeoutClient: Time.Duration?,
 	/// Terminate TLS on this frontend. The bind declares `strict-sni`, so a
 	/// handshake whose SNI no rule brought a certificate for is refused rather
@@ -115,10 +187,15 @@ export type FrontendOptions {
 	tls: Tls?,
 }
 
+/// Network, replica sizing and listeners for `Proxy`.
 export type IngressOptions<TFrontend> {
+	/// Network name and prefix for replica names.
 	name: Str,
+	/// Region for the network and replicas. Defaults to the repository's region.
 	region: Str?,
+	/// Number of proxy pods, each with its own gateway.
 	replicas: Int,
+	/// Resource limits and public address families for each pod.
 	replica: {
 		/// CPU limit of a replica's proxy, in millicores.
 		cpu: Int,
@@ -131,10 +208,16 @@ export type IngressOptions<TFrontend> {
 		/// as well as on its IPv6 one.
 		ipv4: Bool?,
 	},
+	/// Default timeouts for all listeners and backends.
 	timeouts: Timeouts?,
+	/// Listeners keyed by the names rules use. Atom keys such as `.http`
+	/// and `.https` let SCL check those names at compile time.
 	frontends: #{TFrontend: FrontendOptions},
-	/// Plain HTTP frontend name to TLS-terminating HTTP frontend name. Strings
-	/// keep redirects out of the type inferred for registered rules.
+	/// Redirect all requests from a plain HTTP listener to one that terminates
+	/// TLS, preserving the host, path and query with a 301. Use strings even
+	/// for atom keys: `#{ "http": "https" }`. Register rules and certificates
+	/// on the destination only. A public source needs a public destination;
+	/// a private source needs a destination port of at least 1024.
 	redirects: #{Str: Str}?,
 	/// The private IPv4 range of the ingress network, `192.168.42.0/24` when
 	/// omitted.
@@ -145,6 +228,7 @@ export type IngressOptions<TFrontend> {
 	networkCidr6: Str?,
 }
 
+/// The network, public endpoints and rule constructor returned by `Proxy`.
 export type Ingress<TFrontend> {
 	/// The network the replicas are on. A backend is reached over it, so
 	/// whatever a rule names as one needs a NIC on it; a name published with
@@ -154,11 +238,17 @@ export type Ingress<TFrontend> {
 	/// its own and so outlive the proxy behind them. `ipv4` is `nil` unless
 	/// the replicas were asked to publish on IPv4.
 	addresses: [{ ipv4: Str?, ipv6: Str }],
+	/// Register a route from the calling deployment. Invalid input raises
+	/// `InvalidRule` before the rule is registered.
 	Rule: fn(RuleOptions<TFrontend>) Rule<TFrontend>,
 }
 
+/// Raised by `Proxy` with a description of a port conflict, invalid port
+/// or invalid redirect.
 export let InvalidOptions = exception(Str)
 
+/// Raised by `ingress.Rule` with the reason a route cannot be registered,
+/// for example a path matcher on a TCP frontend.
 export let InvalidRule = exception(Str)
 
 let msOr = fn(d: Time.Duration?, fallback: Int)
@@ -884,6 +974,13 @@ let checkedFrontends = fn(frontends: [FrontendSpec])
 /// ingress does not say: 1 GiB, many times the size of the proxy's image.
 let defaultScratch = 1073741824
 
+/// Create a dual-stack network and run HAProxy replicas with one gateway
+/// each. The proxy collects registered rules from across the organization
+/// and replaces pods when their configuration changes. Gateway addresses
+/// stay stable across those replacements.
+///
+/// Export the result to let other deployments attach backends to `network`
+/// and register their own routes with `Rule`.
 export let Proxy = fn<TFrontend>(opts: IngressOptions<TFrontend>)
 	let resolvedTimeouts = switch opts.timeouts
 		case nil: { connectMs: 5000, clientMs: 30000, serverMs: 30000 }

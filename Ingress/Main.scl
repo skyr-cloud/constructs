@@ -1,5 +1,6 @@
-//! Reusable ingress constructs. Consumers import Self/LoadBalancer (or the
-//! modules a deployment of this repository exports) rather than this
-//! entrypoint, which deploys nothing by itself.
+//! Shared HTTP and TCP ingress for services on a Skyr network.
+//!
+//! Import `Constructs/Ingress/LoadBalancer` and call `LoadBalancer.Proxy` to
+//! create an ingress. This entrypoint deploys no resources of its own.
 
 import Self/LoadBalancer

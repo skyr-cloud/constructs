@@ -18,10 +18,11 @@
 //! should stop the deployment, loudly. Recovering is `try`/`catch`:
 //!
 //! ```scl
+//! let value = Encoding.fromJson("\"8080\"")   // A string, not a number.
 //! try
-//! 	Decode.int(value)
+//! 	"Port: {Decode.int(value)}"
 //! catch Decode.DecodeError(e):
-//! 	Decode.formatError(e)
+//! 	Decode.formatError(e)   // at $: expected Int, got "8080"
 //! ```
 
 import Std/Dict
