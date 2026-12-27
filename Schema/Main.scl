@@ -1,5 +1,6 @@
-//! Reusable schema constructs. Consumers import Self/Decode (or the modules a
-//! deployment of this repository exports) rather than this entrypoint, which
-//! deploys nothing by itself.
+//! Decode JSON, YAML and TOML documents into typed SCL values.
+//!
+//! Import `Constructs/Schema/Decode` and apply a decoder to the result of a
+//! `Std/Encoding` parser. This entrypoint deploys no resources of its own.
 
 import Self/Decode
